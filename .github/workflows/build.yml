@@ -1,0 +1,663 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Criar arquivos do projeto
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.adaptivefps"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.adaptivefps"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              androidResources { noCompress += "tflite" }
+          }
+
+          dependencies {
+              implementation("org.tensorflow:tensorflow-lite:2.14.0")
+              implementation("org.tensorflow:tensorflow-lite-gpu:2.14.0")
+              implementation("org.tensorflow:tensorflow-lite-gpu-api:2.14.0")
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AdaptiveFpsAI"
+          include(":app")
+          EOF_FILE
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
+          cat > 'app/src/main/res/values/strings.xml' <<'EOF_FILE'
+          <resources>
+              <string name="app_name">Adaptive FPS AI</string>
+          </resources>
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/java/com/example/adaptivefps/App.kt')"
+          cat > 'app/src/main/java/com/example/adaptivefps/App.kt' <<'EOF_FILE'
+          package com.example.adaptivefps
+
+          import android.app.Activity
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+          import android.util.Log
+          import android.view.Gravity
+          import android.view.SurfaceHolder
+          import android.view.SurfaceView
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.util.concurrent.LinkedBlockingQueue
+          import kotlin.math.roundToInt
+          import org.tensorflow.lite.Interpreter
+          import org.tensorflow.lite.gpu.CompatibilityList
+          import org.tensorflow.lite.gpu.GpuDelegate
+          import rikka.shizuku.Shizuku
+
+          /**
+           * Decide quando a IA liga e qual multiplicador usar.
+           *
+           * - Tela <= 60 Hz: IA desligada enquanto o jogo estiver em ~60 FPS.
+           *   Liga abaixo de 55 e só desliga acima de 58 (histerese).
+           * - Tela > 60 Hz (90/120/144...): IA liga sempre que o jogo estiver
+           *   abaixo da taxa da tela.
+           * - Multiplicador: 2x ou 4x (o modelo gera o frame do meio; 4x = recursão).
+           */
+          class AdaptiveFpsPolicy {
+
+              private var active = false
+
+              fun multiplier(displayHz: Float, gameFps: Float): Int {
+                  if (gameFps <= 0f) return 1
+
+                  active = if (displayHz <= 61f) {
+                      if (active) gameFps < 58f else gameFps < 55f
+                  } else {
+                      if (active) gameFps < displayHz - 2f else gameFps < displayHz - 5f
+                  }
+                  if (!active) return 1
+
+                  val ratio = (displayHz / gameFps).roundToInt()
+                  return if (ratio >= 3) 4 else 2
+              }
+          }
+
+          /** Mede o FPS real do jogo pelo intervalo entre os frames capturados. */
+          class FpsMeter(private val window: Int = 30) {
+
+              private val stamps = ArrayDeque<Long>()
+
+              @Synchronized
+              fun tick(nowNanos: Long) {
+                  stamps.addLast(nowNanos)
+                  while (stamps.size > window) stamps.removeFirst()
+              }
+
+              @Synchronized
+              fun fps(): Float {
+                  if (stamps.size < 2) return 0f
+                  val spanSec = (stamps.last() - stamps.first()) / 1_000_000_000f
+                  return if (spanSec <= 0f) 0f else (stamps.size - 1) / spanSec
+              }
+          }
+
+          /**
+           * O Shizuku só dá permissões elevadas (shell). Ele NÃO processa os frames.
+           * A inferência roda na GPU/NPU via TFLite (ver FrameInterpolator).
+           */
+          object ShizukuHelper {
+
+              fun isAvailable(): Boolean = try { Shizuku.pingBinder() } catch (_: Throwable) { false }
+
+              fun isGranted(): Boolean = isAvailable() &&
+                  Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+
+              fun requestPermission(requestCode: Int) {
+                  if (isAvailable()) Shizuku.requestPermission(requestCode)
+              }
+
+              /** Executa um comando shell com a permissão do Shizuku. */
+              fun exec(command: String): String {
+                  val method = Shizuku::class.java.getDeclaredMethod(
+                      "newProcess",
+                      Array<String>::class.java,
+                      Array<String>::class.java,
+                      String::class.java
+                  ).apply { isAccessible = true }
+                  val process = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+                  val out = process.inputStream.bufferedReader().readText()
+                  process.waitFor()
+                  return out
+              }
+
+              /** Concede o overlay sem abrir a tela de configurações. */
+              fun grantOverlay(packageName: String) =
+                  exec("appops set $packageName SYSTEM_ALERT_WINDOW allow")
+
+              /** Força a taxa de atualização mínima/máxima da tela (se o aparelho respeitar). */
+              fun forceRefreshRate(hz: Int) {
+                  exec("settings put system min_refresh_rate $hz")
+                  exec("settings put system peak_refresh_rate $hz")
+              }
+          }
+
+          /**
+           * Interpolação de frames com TFLite.
+           *
+           * Ordem de aceleração: GPU delegate -> CPU (4 threads) como fallback.
+           *
+           * >>> PONTO DE ENCAIXE DO MODELO <<<
+           * Coloque o modelo em app/src/main/assets/rife.tflite
+           *   entradas : 2 tensores float32 [1, MODEL_H, MODEL_W, 3] (frame A, frame B), valores 0..1
+           *   saída    : 1 tensor  float32 [1, MODEL_H, MODEL_W, 3] (frame do meio)
+           * Se o arquivo não existir, usa uma mistura simples (50/50) só para testar o pipeline.
+           */
+          class FrameInterpolator(context: Context) {
+
+              companion object {
+                  const val MODEL_ASSET = "rife.tflite"
+                  const val MODEL_W = 256
+                  const val MODEL_H = 256
+                  private const val TAG = "FrameInterpolator"
+              }
+
+              private var interpreter: Interpreter? = null
+              private var gpuDelegate: GpuDelegate? = null
+              val usingGpu: Boolean get() = gpuDelegate != null
+
+              private val inA = ByteBuffer.allocateDirect(4 * MODEL_W * MODEL_H * 3).order(ByteOrder.nativeOrder())
+              private val inB = ByteBuffer.allocateDirect(4 * MODEL_W * MODEL_H * 3).order(ByteOrder.nativeOrder())
+              private val out = ByteBuffer.allocateDirect(4 * MODEL_W * MODEL_H * 3).order(ByteOrder.nativeOrder())
+              private val pixels = IntArray(MODEL_W * MODEL_H)
+
+              init {
+                  try {
+                      val options = Interpreter.Options()
+                      val compat = CompatibilityList()
+                      if (compat.isDelegateSupportedOnThisDevice) {
+                          gpuDelegate = GpuDelegate(compat.bestOptionsForThisDevice)
+                          options.addDelegate(gpuDelegate)
+                      } else {
+                          options.setNumThreads(4)
+                      }
+                      interpreter = Interpreter(loadModel(context), options)
+                      Log.i(TAG, "Modelo carregado. GPU = $usingGpu")
+                  } catch (e: Exception) {
+                      Log.w(TAG, "Modelo não encontrado/ inválido, usando blend simples: ${e.message}")
+                  }
+              }
+
+              /** Gera (mult - 1) frames entre [a] e [b]. mult = 2 -> 1 frame, mult = 4 -> 3 frames. */
+              fun interpolate(a: Bitmap, b: Bitmap, mult: Int): List<Bitmap> {
+                  val mid = mid(a, b)
+                  if (mult < 4) return listOf(mid)
+                  return listOf(mid(a, mid), mid, mid(mid, b))
+              }
+
+              private fun mid(a: Bitmap, b: Bitmap): Bitmap {
+                  val itp = interpreter ?: return blend(a, b)
+
+                  fill(inA, a)
+                  fill(inB, b)
+                  out.rewind()
+                  itp.runForMultipleInputsOutputs(arrayOf<Any>(inA, inB), mapOf(0 to out))
+                  return toBitmap(out, a.width, a.height)
+              }
+
+              private fun fill(buf: ByteBuffer, src: Bitmap) {
+                  val scaled = Bitmap.createScaledBitmap(src, MODEL_W, MODEL_H, true)
+                  scaled.getPixels(pixels, 0, MODEL_W, 0, 0, MODEL_W, MODEL_H)
+                  buf.rewind()
+                  for (p in pixels) {
+                      buf.putFloat(((p shr 16) and 0xFF) / 255f)
+                      buf.putFloat(((p shr 8) and 0xFF) / 255f)
+                      buf.putFloat((p and 0xFF) / 255f)
+                  }
+                  buf.rewind()
+                  if (scaled !== src) scaled.recycle()
+              }
+
+              private fun toBitmap(buf: ByteBuffer, w: Int, h: Int): Bitmap {
+                  buf.rewind()
+                  for (i in pixels.indices) {
+                      val r = (buf.float.coerceIn(0f, 1f) * 255f).toInt()
+                      val g = (buf.float.coerceIn(0f, 1f) * 255f).toInt()
+                      val b = (buf.float.coerceIn(0f, 1f) * 255f).toInt()
+                      pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                  }
+                  val small = Bitmap.createBitmap(pixels, MODEL_W, MODEL_H, Bitmap.Config.ARGB_8888)
+                  return Bitmap.createScaledBitmap(small, w, h, true).also { if (it !== small) small.recycle() }
+              }
+
+              private fun blend(a: Bitmap, b: Bitmap): Bitmap {
+                  val w = a.width
+                  val h = a.height
+                  val pa = IntArray(w * h)
+                  val pb = IntArray(w * h)
+                  a.getPixels(pa, 0, w, 0, 0, w, h)
+                  b.getPixels(pb, 0, w, 0, 0, w, h)
+                  for (i in pa.indices) {
+                      val x = pa[i]
+                      val y = pb[i]
+                      val r = (((x shr 16) and 0xFF) + ((y shr 16) and 0xFF)) / 2
+                      val g = (((x shr 8) and 0xFF) + ((y shr 8) and 0xFF)) / 2
+                      val bl = ((x and 0xFF) + (y and 0xFF)) / 2
+                      pa[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+                  }
+                  return Bitmap.createBitmap(pa, w, h, Bitmap.Config.ARGB_8888)
+              }
+
+              private fun loadModel(context: Context): ByteBuffer {
+                  val bytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
+                  return ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).apply {
+                      put(bytes); rewind()
+                  }
+              }
+
+              fun close() {
+                  interpreter?.close()
+                  gpuDelegate?.close()
+              }
+          }
+
+          /**
+           * Overlay em tela cheia que exibe os frames originais + interpolados,
+           * espaçados de forma uniforme. Quando a IA está desligada o overlay fica
+           * escondido e o jogo aparece normalmente.
+           */
+          class OverlayRenderer(private val context: Context) {
+
+              private class Item(val bitmap: Bitmap, val delayMs: Long)
+
+              private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val main = Handler(Looper.getMainLooper())
+              private val queue = LinkedBlockingQueue<Item>(8)
+              private val surfaceView = SurfaceView(context)
+              @Volatile private var running = true
+              @Volatile private var surfaceReady = false
+              private var added = false
+
+              private val thread = Thread({
+                  while (running) {
+                      val item = try { queue.take() } catch (_: InterruptedException) { break }
+                      val t0 = System.nanoTime()
+                      draw(item.bitmap)
+                      val spent = (System.nanoTime() - t0) / 1_000_000
+                      val wait = item.delayMs - spent
+                      if (wait > 0) try { Thread.sleep(wait) } catch (_: InterruptedException) { break }
+                  }
+              }, "overlay-renderer")
+
+              fun show() {
+                  main.post {
+                      if (added) return@post
+                      surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+                          override fun surfaceCreated(h: SurfaceHolder) { surfaceReady = true }
+                          override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
+                          override fun surfaceDestroyed(h: SurfaceHolder) { surfaceReady = false }
+                      })
+                      val lp = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT
+                      )
+                      wm.addView(surfaceView, lp)
+                      surfaceView.visibility = SurfaceView.GONE
+                      added = true
+                      thread.start()
+                  }
+              }
+
+              fun setVisible(visible: Boolean) {
+                  main.post {
+                      if (added) surfaceView.visibility = if (visible) SurfaceView.VISIBLE else SurfaceView.GONE
+                  }
+              }
+
+              /** Enfileira frames; [gapMs] é o tempo entre eles. Descarta o mais antigo se estiver cheio. */
+              fun enqueue(frames: List<Bitmap>, gapMs: Float) {
+                  for (f in frames) {
+                      if (!queue.offer(Item(f, gapMs.toLong()))) {
+                          queue.poll()
+                          queue.offer(Item(f, gapMs.toLong()))
+                      }
+                  }
+              }
+
+              private fun draw(bmp: Bitmap) {
+                  if (!surfaceReady) return
+                  val holder = surfaceView.holder
+                  val canvas = holder.lockCanvas() ?: return
+                  try {
+                      canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), null)
+                  } finally {
+                      holder.unlockCanvasAndPost(canvas)
+                  }
+              }
+
+              fun release() {
+                  running = false
+                  thread.interrupt()
+                  main.post { if (added) wm.removeView(surfaceView); added = false }
+              }
+          }
+
+          /**
+           * Pipeline: captura -> mede FPS -> política adaptativa -> interpolação (GPU) -> overlay.
+           */
+          class CaptureService : Service() {
+
+              companion object {
+                  const val EXTRA_CODE = "code"
+                  const val EXTRA_DATA = "data"
+                  private const val CHANNEL = "adaptive_fps"
+                  private const val SCALE = 2 // captura em metade da resolução (mais rápido)
+              }
+
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var virtualDisplay: VirtualDisplay? = null
+
+              private lateinit var overlay: OverlayRenderer
+              private lateinit var interpolator: FrameInterpolator
+              private val meter = FpsMeter()
+              private val policy = AdaptiveFpsPolicy()
+              private val worker = HandlerThread("fps-worker").apply { start() }
+
+              private var previous: Bitmap? = null
+              private var displayHz = 60f
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              @Suppress("DEPRECATION")
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  startForeground(1, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+                  val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
+                  val data = intent?.getParcelableExtra<Intent>(EXTRA_DATA)
+                  if (data == null) { stopSelf(); return START_NOT_STICKY }
+
+                  val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+                  displayHz = dm.getDisplay(0).refreshRate
+
+                  interpolator = FrameInterpolator(this)
+                  overlay = OverlayRenderer(this).also { it.show() }
+
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  projection = mpm.getMediaProjection(code, data).also {
+                      it.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() { stopSelf() }
+                      }, Handler(worker.looper))
+                  }
+
+                  val metrics = resources.displayMetrics
+                  val w = metrics.widthPixels / SCALE
+                  val h = metrics.heightPixels / SCALE
+
+                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3).also { r ->
+                      r.setOnImageAvailableListener({ reader ->
+                          val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                          val bmp = try { img.toBitmap(w, h) } finally { img.close() }
+                          onFrame(bmp)
+                      }, Handler(worker.looper))
+                  }
+
+                  virtualDisplay = projection!!.createVirtualDisplay(
+                      "adaptive-fps", w, h, metrics.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader!!.surface, null, null
+                  )
+                  return START_NOT_STICKY
+              }
+
+              private fun onFrame(bmp: Bitmap) {
+                  meter.tick(System.nanoTime())
+                  val fps = meter.fps()
+                  val mult = policy.multiplier(displayHz, fps)
+                  val prev = previous
+
+                  if (prev != null && mult > 1 && fps > 0f) {
+                      val mids = interpolator.interpolate(prev, bmp, mult)
+                      val gapMs = 1000f / (fps * mult)
+                      overlay.setVisible(true)
+                      overlay.enqueue(mids + bmp, gapMs)
+                  } else {
+                      overlay.setVisible(false) // bypass: o jogo aparece normalmente
+                  }
+                  previous = bmp
+              }
+
+              private fun Image.toBitmap(w: Int, h: Int): Bitmap {
+                  val plane = planes[0]
+                  val rowPadding = plane.rowStride - plane.pixelStride * w
+                  val full = Bitmap.createBitmap(w + rowPadding / plane.pixelStride, h, Bitmap.Config.ARGB_8888)
+                  full.copyPixelsFromBuffer(plane.buffer)
+                  return if (rowPadding == 0) full else Bitmap.createBitmap(full, 0, 0, w, h).also { full.recycle() }
+              }
+
+              private fun buildNotification(): Notification {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Adaptive FPS", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  return Notification.Builder(this, CHANNEL)
+                      .setContentTitle("Adaptive FPS AI ativo")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .build()
+              }
+
+              override fun onDestroy() {
+                  virtualDisplay?.release()
+                  reader?.close()
+                  projection?.stop()
+                  if (::overlay.isInitialized) overlay.release()
+                  if (::interpolator.isInitialized) interpolator.close()
+                  worker.quitSafely()
+                  super.onDestroy()
+              }
+          }
+
+          class MainActivity : Activity() {
+
+              private val reqProjection = 100
+              private val reqShizuku = 101
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  status = TextView(this).apply { textSize = 16f }
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  root.addView(TextView(this).apply { text = "Adaptive FPS AI"; textSize = 24f })
+                  root.addView(status)
+
+                  root.addView(Button(this).apply {
+                      text = "1. Permissão Shizuku"
+                      setOnClickListener {
+                          if (!ShizukuHelper.isAvailable()) toast("Abra o app Shizuku e inicie o serviço")
+                          else ShizukuHelper.requestPermission(reqShizuku)
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "2. Permissão de overlay"
+                      setOnClickListener {
+                          if (ShizukuHelper.isGranted()) ShizukuHelper.grantOverlay(packageName)
+                          else startActivity(
+                              Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                          )
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "3. Iniciar"
+                      setOnClickListener {
+                          val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                          startActivityForResult(mpm.createScreenCaptureIntent(), reqProjection)
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Parar"
+                      setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
+                  })
+
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val hz = windowManager.defaultDisplay.refreshRate
+                  status.text = "Tela: ${hz.toInt()} Hz\n" +
+                      "Shizuku: " + when {
+                      ShizukuHelper.isGranted() -> "autorizado"
+                      ShizukuHelper.isAvailable() -> "disponível (sem permissão)"
+                      else -> "não encontrado"
+                  } + "\nOverlay: " + if (Settings.canDrawOverlays(this)) "ok" else "falta permitir"
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == reqProjection && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, CaptureService::class.java)
+                          .putExtra(CaptureService.EXTRA_CODE, resultCode)
+                          .putExtra(CaptureService.EXTRA_DATA, data)
+                      startForegroundService(i)
+                  }
+              }
+
+              private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+          }
+          EOF_FILE
+
+      - name: Compilar
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/*.apk
