@@ -91,10 +91,17 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
               <application
                   android:allowBackup="false"
                   android:label="@string/app_name"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  android:theme="@android:style/Theme.Material.NoActionBar">
 
                   <activity
                       android:name=".MainActivity"
@@ -131,6 +138,7 @@ jobs:
           package com.example.adaptivefps
 
           import android.app.Activity
+          import android.app.AlertDialog
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
@@ -140,8 +148,11 @@ jobs:
           import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
           import android.graphics.Bitmap
+          import android.graphics.Color
           import android.graphics.PixelFormat
           import android.graphics.Rect
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
           import android.media.Image
@@ -157,36 +168,55 @@ jobs:
           import android.provider.Settings
           import android.util.Log
           import android.view.Gravity
+          import android.view.MotionEvent
           import android.view.SurfaceHolder
           import android.view.SurfaceView
+          import android.view.View
+          import android.view.ViewGroup
           import android.view.WindowManager
           import android.widget.Button
           import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Switch
           import android.widget.TextView
           import android.widget.Toast
           import java.nio.ByteBuffer
           import java.nio.ByteOrder
           import java.util.concurrent.LinkedBlockingQueue
+          import kotlin.math.abs
           import kotlin.math.roundToInt
           import org.tensorflow.lite.Interpreter
           import org.tensorflow.lite.gpu.CompatibilityList
           import org.tensorflow.lite.gpu.GpuDelegate
           import rikka.shizuku.Shizuku
 
+          object Prefs {
+              private fun sp(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+              fun int(c: Context, k: String, d: Int) = sp(c).getInt(k, d)
+              fun setInt(c: Context, k: String, v: Int) = sp(c).edit().putInt(k, v).apply()
+
+              fun bool(c: Context, k: String, d: Boolean) = sp(c).getBoolean(k, d)
+              fun setBool(c: Context, k: String, v: Boolean) = sp(c).edit().putBoolean(k, v).apply()
+
+              fun str(c: Context, k: String): String? = sp(c).getString(k, null)
+              fun setStr(c: Context, k: String, v: String?) = sp(c).edit().putString(k, v).apply()
+          }
+
           /**
            * Decide quando a IA liga e qual multiplicador usar.
-           *
-           * - Tela <= 60 Hz: IA desligada enquanto o jogo estiver em ~60 FPS.
-           *   Liga abaixo de 55 e só desliga acima de 58 (histerese).
-           * - Tela > 60 Hz (90/120/144...): IA liga sempre que o jogo estiver
-           *   abaixo da taxa da tela.
-           * - Multiplicador: 2x ou 4x (o modelo gera o frame do meio; 4x = recursão).
+           * - Tela <= 60 Hz: liga abaixo de 55 FPS, desliga acima de 58.
+           * - Tela > 60 Hz: liga quando o jogo estiver abaixo da taxa da tela.
+           * - forced = 0 (Auto), 2 ou 4 (multiplicador fixo escolhido pelo usuario).
            */
           class AdaptiveFpsPolicy {
 
               private var active = false
 
-              fun multiplier(displayHz: Float, gameFps: Float): Int {
+              fun multiplier(displayHz: Float, gameFps: Float, forced: Int = 0): Int {
                   if (gameFps <= 0f) return 1
 
                   active = if (displayHz <= 61f) {
@@ -195,6 +225,7 @@ jobs:
                       if (active) gameFps < displayHz - 2f else gameFps < displayHz - 5f
                   }
                   if (!active) return 1
+                  if (forced > 0) return forced
 
                   val ratio = (displayHz / gameFps).roundToInt()
                   return if (ratio >= 3) 4 else 2
@@ -465,8 +496,135 @@ jobs:
               }
           }
 
+          /** Contador de FPS (HUD) e botao flutuante para ligar/pausar a IA. */
+          class ControlOverlays(
+              private val context: Context,
+              private val showFps: Boolean,
+              private val floating: Boolean
+          ) {
+              private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val main = Handler(Looper.getMainLooper())
+              private var hud: TextView? = null
+              private var button: TextView? = null
+              private var buttonBg: GradientDrawable? = null
+              private val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+
+              private fun dp(v: Int) = (v * context.resources.displayMetrics.density).toInt()
+
+              fun show() {
+                  main.post {
+                      if (showFps) addHud()
+                      if (floating) addButton()
+                  }
+              }
+
+              fun setHud(text: String) {
+                  main.post { hud?.text = text }
+              }
+
+              private fun addHud() {
+                  val tv = TextView(context).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 11f
+                      typeface = Typeface.MONOSPACE
+                      setPadding(dp(6), dp(2), dp(6), dp(2))
+                      setBackgroundColor(0x99000000.toInt())
+                      text = "Adaptive FPS AI"
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      type,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = dp(8)
+                      y = dp(24)
+                  }
+                  wm.addView(tv, lp)
+                  hud = tv
+              }
+
+              private fun addButton() {
+                  val bg = GradientDrawable().apply { shape = GradientDrawable.OVAL }
+                  val tv = TextView(context).apply {
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      textSize = 14f
+                      typeface = Typeface.DEFAULT_BOLD
+                      background = bg
+                  }
+                  buttonBg = bg
+                  button = tv
+                  refreshButton()
+
+                  val lp = WindowManager.LayoutParams(
+                      dp(48), dp(48), type,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = dp(8)
+                      y = dp(160)
+                  }
+
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  var moved = false
+                  tv.setOnTouchListener { v, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = lp.x; startY = lp.y
+                              touchX = e.rawX; touchY = e.rawY
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (e.rawX - touchX).toInt()
+                              val dy = (e.rawY - touchY).toInt()
+                              if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                              lp.x = startX + dx
+                              lp.y = startY + dy
+                              wm.updateViewLayout(v, lp)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) {
+                                  CaptureService.enabled = !CaptureService.enabled
+                                  refreshButton()
+                              }
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+                  wm.addView(tv, lp)
+              }
+
+              private fun refreshButton() {
+                  val on = CaptureService.enabled
+                  button?.text = if (on) "AI" else "II"
+                  buttonBg?.setColor(if (on) 0xFF7C5CFF.toInt() else 0xFF555555.toInt())
+              }
+
+              fun release() {
+                  main.post {
+                      hud?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+                      button?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+                      hud = null
+                      button = null
+                  }
+              }
+          }
+
           /**
-           * Pipeline: captura -> mede FPS -> política adaptativa -> interpolação (GPU) -> overlay.
+           * Pipeline: captura -> mede FPS -> politica adaptativa -> interpolacao (GPU) -> overlay.
            */
           class CaptureService : Service() {
 
@@ -474,7 +632,11 @@ jobs:
                   const val EXTRA_CODE = "code"
                   const val EXTRA_DATA = "data"
                   private const val CHANNEL = "adaptive_fps"
-                  private const val SCALE = 2 // captura em metade da resolução (mais rápido)
+
+                  @Volatile var running = false
+                  @Volatile var enabled = true
+                  @Volatile var gameFps = 0f
+                  @Volatile var outFps = 0f
               }
 
               private var projection: MediaProjection? = null
@@ -483,12 +645,32 @@ jobs:
 
               private lateinit var overlay: OverlayRenderer
               private lateinit var interpolator: FrameInterpolator
+              private lateinit var controls: ControlOverlays
               private val meter = FpsMeter()
               private val policy = AdaptiveFpsPolicy()
               private val worker = HandlerThread("fps-worker").apply { start() }
+              private val ui = Handler(Looper.getMainLooper())
 
               private var previous: Bitmap? = null
               private var displayHz = 60f
+              private var forcedMult = 0
+              private var perfMode = false
+
+              private val hudTick = object : Runnable {
+                  override fun run() {
+                      controls.setHud(hudText())
+                      ui.postDelayed(this, 500)
+                  }
+              }
+
+              private fun hudText(): String {
+                  val state = when {
+                      !enabled -> "IA pausada"
+                      gameFps > 0f && outFps > gameFps + 1f -> "IA ${(outFps / gameFps).toInt()}x"
+                      else -> "IA em espera"
+                  }
+                  return "Jogo ${gameFps.toInt()} FPS > ${outFps.toInt()} FPS | $state"
+              }
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -500,11 +682,30 @@ jobs:
                   val data = intent?.getParcelableExtra<Intent>(EXTRA_DATA)
                   if (data == null) { stopSelf(); return START_NOT_STICKY }
 
+                  perfMode = Prefs.bool(this, "perf", false)
+                  forcedMult = when (Prefs.int(this, "mode", 0)) {
+                      1 -> 2
+                      2 -> 4
+                      else -> 0
+                  }
+                  val flow = Prefs.int(this, "flow", 50)
+                  val pct = if (perfMode) minOf(flow, 40) else flow
+
                   val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
                   displayHz = dm.getDisplay(0).refreshRate
 
+                  enabled = true
+                  gameFps = 0f
+                  outFps = 0f
+
                   interpolator = FrameInterpolator(this)
                   overlay = OverlayRenderer(this).also { it.show() }
+                  controls = ControlOverlays(
+                      this,
+                      Prefs.bool(this, "showFps", true),
+                      Prefs.bool(this, "floating", true)
+                  ).also { it.show() }
+                  ui.post(hudTick)
 
                   val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                   projection = mpm.getMediaProjection(code, data).also {
@@ -514,8 +715,8 @@ jobs:
                   }
 
                   val metrics = resources.displayMetrics
-                  val w = metrics.widthPixels / SCALE
-                  val h = metrics.heightPixels / SCALE
+                  val w = maxOf(64, metrics.widthPixels * pct / 100)
+                  val h = maxOf(64, metrics.heightPixels * pct / 100)
 
                   reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3).also { r ->
                       r.setOnImageAvailableListener({ reader ->
@@ -530,22 +731,28 @@ jobs:
                       DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                       reader!!.surface, null, null
                   )
+                  running = true
                   return START_NOT_STICKY
               }
 
               private fun onFrame(bmp: Bitmap) {
                   meter.tick(System.nanoTime())
                   val fps = meter.fps()
-                  val mult = policy.multiplier(displayHz, fps)
+                  gameFps = fps
+
+                  var mult = if (enabled) policy.multiplier(displayHz, fps, forcedMult) else 1
+                  if (perfMode && mult > 2) mult = 2
                   val prev = previous
 
                   if (prev != null && mult > 1 && fps > 0f) {
                       val mids = interpolator.interpolate(prev, bmp, mult)
                       val gapMs = 1000f / (fps * mult)
+                      outFps = fps * mult
                       overlay.setVisible(true)
                       overlay.enqueue(mids + bmp, gapMs)
                   } else {
-                      overlay.setVisible(false) // bypass: o jogo aparece normalmente
+                      outFps = fps
+                      overlay.setVisible(false)
                   }
                   previous = bmp
               }
@@ -570,10 +777,13 @@ jobs:
               }
 
               override fun onDestroy() {
+                  running = false
+                  ui.removeCallbacks(hudTick)
                   virtualDisplay?.release()
                   reader?.close()
                   projection?.stop()
                   if (::overlay.isInitialized) overlay.release()
+                  if (::controls.isInitialized) controls.release()
                   if (::interpolator.isInitialized) interpolator.close()
                   worker.quitSafely()
                   super.onDestroy()
@@ -584,60 +794,230 @@ jobs:
 
               private val reqProjection = 100
               private val reqShizuku = 101
+
+              private val bgColor = 0xFF0F1115.toInt()
+              private val cardColor = 0xFF1A1D24.toInt()
+              private val accent = 0xFF7C5CFF.toInt()
+              private val subColor = 0xFF9AA0AD.toInt()
+              private val mp = ViewGroup.LayoutParams.MATCH_PARENT
+              private val wc = ViewGroup.LayoutParams.WRAP_CONTENT
+
+              private lateinit var startBtn: Button
               private lateinit var status: TextView
+              private lateinit var gameInfo: TextView
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun label(text: String, size: Float, color: Int, bold: Boolean = false) =
+                  TextView(this).apply {
+                      this.text = text
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) typeface = Typeface.DEFAULT_BOLD
+                  }
+
+              private fun section(title: String, vararg views: View): LinearLayout {
+                  val c = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(14), dp(16), dp(14))
+                      background = GradientDrawable().apply {
+                          setColor(cardColor)
+                          cornerRadius = dp(16).toFloat()
+                      }
+                      layoutParams = LinearLayout.LayoutParams(mp, wc).apply { bottomMargin = dp(12) }
+                  }
+                  c.addView(label(title, 15f, accent, true))
+                  views.forEach { c.addView(it) }
+                  return c
+              }
+
+              private fun button(text: String, filled: Boolean, onClick: () -> Unit) = Button(this).apply {
+                  this.text = text
+                  isAllCaps = false
+                  setTextColor(Color.WHITE)
+                  background = GradientDrawable().apply {
+                      setColor(if (filled) accent else 0xFF2A2E38.toInt())
+                      cornerRadius = dp(12).toFloat()
+                  }
+                  layoutParams = LinearLayout.LayoutParams(mp, dp(52)).apply { topMargin = dp(8) }
+                  setOnClickListener { onClick() }
+              }
+
+              private fun toggle(text: String, key: String, def: Boolean) = Switch(this).apply {
+                  this.text = text
+                  setTextColor(Color.WHITE)
+                  isChecked = Prefs.bool(this@MainActivity, key, def)
+                  setPadding(0, dp(8), 0, dp(8))
+                  setOnCheckedChangeListener { _, checked -> Prefs.setBool(this@MainActivity, key, checked) }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
-                  status = TextView(this).apply { textSize = 16f }
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      gravity = Gravity.CENTER_HORIZONTAL
-                      setPadding(48, 96, 48, 48)
+                      setPadding(dp(16), dp(40), dp(16), dp(24))
+                      setBackgroundColor(bgColor)
                   }
-                  root.addView(TextView(this).apply { text = "Adaptive FPS AI"; textSize = 24f })
+
+                  root.addView(label("Adaptive FPS AI", 26f, Color.WHITE, true))
+                  status = label("", 13f, subColor)
                   root.addView(status)
 
-                  root.addView(Button(this).apply {
-                      text = "1. Permissão Shizuku"
-                      setOnClickListener {
-                          if (!ShizukuHelper.isAvailable()) toast("Abra o app Shizuku e inicie o serviço")
-                          else ShizukuHelper.requestPermission(reqShizuku)
-                      }
-                  })
-                  root.addView(Button(this).apply {
-                      text = "2. Permissão de overlay"
-                      setOnClickListener {
-                          if (ShizukuHelper.isGranted()) ShizukuHelper.grantOverlay(packageName)
-                          else startActivity(
-                              Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-                          )
-                      }
-                  })
-                  root.addView(Button(this).apply {
-                      text = "3. Iniciar"
-                      setOnClickListener {
-                          val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                          startActivityForResult(mpm.createScreenCaptureIntent(), reqProjection)
-                      }
-                  })
-                  root.addView(Button(this).apply {
-                      text = "Parar"
-                      setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
-                  })
+                  startBtn = button("INICIAR", true) { onStartStop() }
+                  (startBtn.layoutParams as LinearLayout.LayoutParams).apply {
+                      topMargin = dp(16); bottomMargin = dp(12); height = dp(60)
+                  }
+                  root.addView(startBtn)
 
-                  setContentView(root)
+                  // Aviso honesto
+                  root.addView(
+                      section(
+                          "Aviso",
+                          label(
+                              "Com a IA ligada, a captura pode enxergar o proprio overlay (efeito espelho). " +
+                                  "Ainda nao esta resolvido.",
+                              12f, subColor
+                          )
+                      )
+                  )
+
+                  // Jogo
+                  gameInfo = label("", 13f, Color.WHITE)
+                  root.addView(
+                      section(
+                          "Jogo",
+                          gameInfo,
+                          button("Escolher jogo", false) { pickGame() }
+                      )
+                  )
+
+                  // Multiplicador
+                  val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+                  listOf("Auto", "2x", "4x").forEachIndexed { i, n ->
+                      rg.addView(RadioButton(this).apply {
+                          id = 1000 + i
+                          text = n
+                          setTextColor(Color.WHITE)
+                      })
+                  }
+                  rg.check(1000 + Prefs.int(this, "mode", 0))
+                  rg.setOnCheckedChangeListener { _, id -> Prefs.setInt(this, "mode", id - 1000) }
+                  root.addView(section("Multiplicador", rg))
+
+                  // Flow scale
+                  val flowLabel = label("", 13f, Color.WHITE)
+                  val seek = SeekBar(this).apply {
+                      max = 75
+                      progress = Prefs.int(this@MainActivity, "flow", 50) - 25
+                  }
+                  fun updFlow(v: Int) { flowLabel.text = "Resolucao do processamento: $v%" }
+                  updFlow(seek.progress + 25)
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                          updFlow(p + 25)
+                          Prefs.setInt(this@MainActivity, "flow", p + 25)
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  root.addView(
+                      section(
+                          "Qualidade (Flow scale)",
+                          flowLabel,
+                          seek,
+                          label("Menor = mais leve. Maior = imagem melhor e mais pesado.", 12f, subColor)
+                      )
+                  )
+
+                  // Opcoes
+                  root.addView(
+                      section(
+                          "Opcoes",
+                          toggle("Modo desempenho (max. 2x, resolucao menor)", "perf", false),
+                          toggle("Mostrar contador de FPS", "showFps", true),
+                          toggle("Botao flutuante (ligar/pausar)", "floating", true)
+                      )
+                  )
+
+                  // Permissoes
+                  root.addView(
+                      section(
+                          "Permissoes",
+                          button("Permissao Shizuku (opcional)", false) {
+                              if (!ShizukuHelper.isAvailable()) toast("Abra o app Shizuku e inicie o servico")
+                              else ShizukuHelper.requestPermission(reqShizuku)
+                          },
+                          button("Permissao de overlay", false) {
+                              if (ShizukuHelper.isGranted()) ShizukuHelper.grantOverlay(packageName)
+                              else startActivity(
+                                  Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                              )
+                          }
+                      )
+                  )
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(bgColor)
+                      addView(root)
+                  })
               }
 
               override fun onResume() {
                   super.onResume()
                   val hz = windowManager.defaultDisplay.refreshRate
-                  status.text = "Tela: ${hz.toInt()} Hz\n" +
-                      "Shizuku: " + when {
-                      ShizukuHelper.isGranted() -> "autorizado"
-                      ShizukuHelper.isAvailable() -> "disponível (sem permissão)"
-                      else -> "não encontrado"
-                  } + "\nOverlay: " + if (Settings.canDrawOverlays(this)) "ok" else "falta permitir"
+                  status.text = "Tela ${hz.toInt()} Hz  |  Shizuku: " + when {
+                      ShizukuHelper.isGranted() -> "ok"
+                      ShizukuHelper.isAvailable() -> "sem permissao"
+                      else -> "nao encontrado"
+                  } + "  |  Overlay: " + if (Settings.canDrawOverlays(this)) "ok" else "falta permitir"
+                  startBtn.text = if (CaptureService.running) "PARAR" else "INICIAR"
+                  refreshGame()
+              }
+
+              private fun refreshGame() {
+                  val pkg = Prefs.str(this, "game")
+                  gameInfo.text = if (pkg == null) "Nenhum jogo escolhido" else {
+                      try {
+                          packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+                      } catch (_: Exception) { pkg }
+                  }
+              }
+
+              private fun pickGame() {
+                  val pm = packageManager
+                  val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(intent, 0)
+                      .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+                      .distinctBy { it.first }
+                      .sortedBy { it.second.lowercase() }
+                  AlertDialog.Builder(this)
+                      .setTitle("Escolha o jogo")
+                      .setItems(apps.map { it.second }.toTypedArray()) { _, i ->
+                          Prefs.setStr(this, "game", apps[i].first)
+                          refreshGame()
+                      }
+                      .setNegativeButton("Nenhum") { _, _ ->
+                          Prefs.setStr(this, "game", null)
+                          refreshGame()
+                      }
+                      .show()
+              }
+
+              private fun onStartStop() {
+                  if (CaptureService.running) {
+                      stopService(Intent(this, CaptureService::class.java))
+                      CaptureService.running = false
+                      startBtn.text = "INICIAR"
+                  } else if (!Settings.canDrawOverlays(this)) {
+                      toast("Permita 'Sobrepor a outros apps' para o Adaptive FPS AI")
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                  } else {
+                      val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      startActivityForResult(mpm.createScreenCaptureIntent(), reqProjection)
+                  }
               }
 
               @Deprecated("Deprecated in Java")
@@ -648,6 +1028,10 @@ jobs:
                           .putExtra(CaptureService.EXTRA_CODE, resultCode)
                           .putExtra(CaptureService.EXTRA_DATA, data)
                       startForegroundService(i)
+                      startBtn.text = "PARAR"
+                      Prefs.str(this, "game")?.let { pkg ->
+                          packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it) }
+                      }
                   }
               }
 
