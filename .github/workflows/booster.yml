@@ -1,0 +1,234 @@
+name: Build AI Frame Booster
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Criar arquivos do projeto
+        run: |
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AIFrameBooster"
+          include(":app")
+          EOF_FILE
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF_FILE
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.aiframebooster"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.aiframebooster"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="false"
+                  android:label="AI Frame Booster"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/java/com/example/aiframebooster/MainActivity.kt')"
+          cat > 'app/src/main/java/com/example/aiframebooster/MainActivity.kt' <<'EOF_FILE'
+          package com.example.aiframebooster
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.webkit.WebView
+
+          class MainActivity : Activity() {
+
+              private lateinit var web: WebView
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  web = WebView(this).apply {
+                      setBackgroundColor(Color.parseColor("#080d18"))
+                      settings.javaScriptEnabled = true
+                      loadUrl("file:///android_asset/index.html")
+                  }
+                  setContentView(web)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (web.canGoBack()) web.goBack() else super.onBackPressed()
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/assets/index.html')"
+          cat > 'app/src/main/assets/index.html' <<'EOF_FILE'
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>AI Frame Booster</title>
+          <style>
+          * { box-sizing: border-box; }
+          body {
+            margin: 0;
+            background: #080d18;
+            color: white;
+            font-family: Arial, sans-serif;
+            text-align: center;
+            padding: 25px;
+          }
+          .card {
+            background: #121d30;
+            border: 1px solid #263b5b;
+            border-radius: 18px;
+            padding: 22px;
+            margin: 18px auto;
+            max-width: 420px;
+          }
+          h1 { color: #36d5ff; }
+          .fps {
+            font-size: 55px;
+            font-weight: bold;
+            color: #36e6a0;
+            margin: 15px;
+          }
+          button, select {
+            width: 100%;
+            padding: 15px;
+            margin-top: 12px;
+            border: 0;
+            border-radius: 12px;
+            font-size: 16px;
+          }
+          button {
+            background: #16b8e8;
+            color: #07111d;
+            font-weight: bold;
+          }
+          select { background: #263b5b; color: white; }
+          .note { color: #aabbd0; font-size: 13px; }
+          </style>
+          </head>
+          <body>
+
+          <h1>AI FRAME BOOSTER</h1>
+          <p>Intelligent Frame Generation</p>
+
+          <div class="card">
+            <h3>FPS Monitor</h3>
+            <div class="fps" id="fps">--</div>
+            <p>Monitor demonstrativo</p>
+          </div>
+
+          <div class="card">
+            <h3>Frame Multiplier</h3>
+            <select id="multiplier">
+              <option value="1">1x - Normal</option>
+              <option value="2">2x - Frame Generation</option>
+            </select>
+
+            <h3>Performance Mode</h3>
+            <select id="quality">
+              <option>Balanced</option>
+              <option>Performance</option>
+              <option>Quality</option>
+            </select>
+
+            <button onclick="startBooster()">
+              ATIVAR BOOSTER
+            </button>
+
+            <button onclick="stopBooster()">
+              DESATIVAR
+            </button>
+
+            <p id="status" class="note">
+              Aguardando ativação
+            </p>
+          </div>
+
+          <p class="note">
+          AI Frame Booster - Android Edition
+          </p>
+
+          <script>
+          let active = false;
+
+          function startBooster() {
+            active = true;
+            document.getElementById("status").textContent =
+              "Perfil selecionado. Geração real de quadros ainda não implementada.";
+          }
+
+          function stopBooster() {
+            active = false;
+            document.getElementById("status").textContent =
+              "Booster desativado.";
+          }
+          </script>
+
+          </body>
+          </html>
+          EOF_FILE
+
+      - name: Compilar
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-frame-booster-apk
+          path: app/build/outputs/apk/debug/*.apk
